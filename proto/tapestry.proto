@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package tapestry;
+
+// --- Core Data Structures ---
+message NodeAddress {
+  string id = 1;
+  string host = 2;
+  int32 port = 3;
+}
+
+message ObjectPointer {
+  string object_id = 1;
+  NodeAddress server_addr = 2;
+}
+
+message StatusResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+// --- Routing Messages ---
+message RouteMessage {
+  NodeAddress sender = 1;
+  string destination_id = 2;
+  string payload = 3;
+}
+
+// --- Object Messages ---
+message PublishRequest {
+  ObjectPointer pointer = 1;
+}
+
+message UnpublishRequest {
+  ObjectPointer pointer = 1;
+}
+
+message ObjectRequest {
+  string object_id = 1;
+  NodeAddress client_addr = 2;
+}
+
+message ObjectResponse {
+  bool found = 1;
+  NodeAddress server_addr = 2;
+  string message = 3;
+}
+
+message FetchRequest {
+  string object_id = 1;
+}
+
+message FetchResponse {
+  bool found = 1;
+  string content = 2;
+  string message = 3;
+}
+
+// --- Dynamic Management Messages ---
+message BackpointerRequest {
+  NodeAddress sender = 1;
+}
+
+message LeaveNotification {
+  string node_id = 1;
+  NodeAddress replacement = 2; 
+}
+
+message FindSurrogateRequest {
+  string target_id = 1;
+}
+
+message FindSurrogateResponse {
+  NodeAddress surrogate = 1;
+}
+
+message FetchRoutingTableRequest {
+  int32 level = 1;
+}
+
+message FetchRoutingTableResponse {
+  repeated NodeAddress neighbors = 1;
+}
+
+// Request to transfer object pointer during join/optimization
+message TransferObjectRequest {
+  ObjectPointer pointer = 1;
+}
+
+// [FIX] RPCs for Multicast Join with Hole Filling
+message InitiateMulticastRequest {
+  NodeAddress new_node = 1;
+  repeated int32 holes = 2; // List of empty slots (level * 16 + digit)
+}
+
+message HandleMulticastRequest {
+  NodeAddress new_node = 1;
+  int32 prefix_length = 2;
+  repeated int32 holes = 3;
+}
+
+// [FIX] New RPC for existing nodes to fill holes in the new node
+message SuggestNeighborRequest {
+  NodeAddress neighbor = 1;
+  int32 level = 2;
+  int32 digit = 3;
+}
+
+// --- Service Definition ---
+service TapestryNode {
+  // Phase 1: Core Routing
+  rpc RouteToNode (RouteMessage) returns (StatusResponse);
+   
+  // Phase 2: Object Location
+  rpc PublishObject (PublishRequest) returns (StatusResponse);
+  rpc UnpublishObject (UnpublishRequest) returns (StatusResponse);
+  rpc RouteToObject (ObjectRequest) returns (ObjectResponse);
+  rpc FetchObject (FetchRequest) returns (FetchResponse);
+
+  // Phase 3/4: Dynamic Management
+  rpc AddBackpointer (BackpointerRequest) returns (StatusResponse);
+  rpc NotifyLeave (LeaveNotification) returns (StatusResponse);
+  rpc FindSurrogate (FindSurrogateRequest) returns (FindSurrogateResponse);
+  rpc FetchRoutingTable (FetchRoutingTableRequest) returns (FetchRoutingTableResponse);
+
+  rpc TransferObject (TransferObjectRequest) returns (StatusResponse);
+  
+  // Multicast and Join Logic
+  rpc InitiateMulticast (InitiateMulticastRequest) returns (StatusResponse);
+  rpc HandleMulticast (HandleMulticastRequest) returns (StatusResponse);
+  rpc SuggestNeighbor (SuggestNeighborRequest) returns (StatusResponse);
+}
