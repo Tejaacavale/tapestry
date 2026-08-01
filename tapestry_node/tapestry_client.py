@@ -2,9 +2,11 @@ import grpc.aio
 from . import tapestry_pb2
 from . import tapestry_pb2_grpc
 import asyncio
+from collections import OrderedDict
 
-# Global cache to implement the "Neighbor Link Layer".
-_CHANNEL_CACHE = {}
+# Global LRU cache for the "Neighbor Link Layer".
+_CHANNEL_CACHE = OrderedDict()
+_CHANNEL_CACHE_MAX = 256
 
 class TapestryClient:
     """
@@ -14,17 +16,24 @@ class TapestryClient:
         self.address = node_address
         self.target = f'{node_address.host}:{node_address.port}'
         
-        # [FIX] Timeout sufficient for local simulation/concurrency
+        # Timeout sufficient for local simulation/concurrency
         self.TIMEOUT = 5.0
 
     def _get_channel(self):
-        if self.target not in _CHANNEL_CACHE:
-            _CHANNEL_CACHE[self.target] = grpc.aio.insecure_channel(self.target)
-        return _CHANNEL_CACHE[self.target]
+        if self.target in _CHANNEL_CACHE:
+            _CHANNEL_CACHE.move_to_end(self.target)
+            return _CHANNEL_CACHE[self.target]
+
+        channel = grpc.aio.insecure_channel(self.target)
+        _CHANNEL_CACHE[self.target] = channel
+        while len(_CHANNEL_CACHE) > _CHANNEL_CACHE_MAX:
+            _, old = _CHANNEL_CACHE.popitem(last=False)
+            asyncio.create_task(old.close())
+        return channel
 
     async def _invalidate_channel(self):
-        if self.target in _CHANNEL_CACHE:
-            channel = _CHANNEL_CACHE.pop(self.target)
+        channel = _CHANNEL_CACHE.pop(self.target, None)
+        if channel is not None:
             await channel.close()
 
     async def _call(self, method_name, request):
@@ -38,7 +47,7 @@ class TapestryClient:
             return None
         except asyncio.CancelledError:
             await self._invalidate_channel()
-            return None
+            raise
 
     # --- Routing ---
     async def route_message(self, sender_addr, destination_id, payload):
