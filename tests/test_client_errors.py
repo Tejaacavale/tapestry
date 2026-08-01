@@ -19,7 +19,35 @@ def clear_channel_cache():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_error_is_reraised():
+async def test_cancelled_error_is_reraised_when_task_cancelling():
+    client = TapestryClient(make_addr("a" * 40, port=1))
+    started = asyncio.Event()
+
+    class HangStub:
+        async def RouteToNode(self, request, timeout=None):
+            started.set()
+            await asyncio.Event().wait()  # block until task is cancelled
+
+    async def runner():
+        with patch(
+            "tapestry_node.tapestry_client.tapestry_pb2_grpc.TapestryNodeStub",
+            return_value=HangStub(),
+        ):
+            with patch.object(client, "_get_channel", return_value=MagicMock()):
+                return await client.route_message(
+                    make_addr("b" * 40), "c" * 40, "payload"
+                )
+
+    task = asyncio.create_task(runner())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_peer_cancel_returns_none():
+    """grpc.aio often raises CancelledError on dead peers; treat as RPC miss."""
     client = TapestryClient(make_addr("a" * 40, port=1))
 
     class BoomStub:
@@ -28,8 +56,8 @@ async def test_cancelled_error_is_reraised():
 
     with patch("tapestry_node.tapestry_client.tapestry_pb2_grpc.TapestryNodeStub", return_value=BoomStub()):
         with patch.object(client, "_get_channel", return_value=MagicMock()):
-            with pytest.raises(asyncio.CancelledError):
-                await client.route_message(make_addr("b" * 40), "c" * 40, "payload")
+            result = await client.route_message(make_addr("b" * 40), "c" * 40, "payload")
+            assert result is None
 
 
 @pytest.mark.asyncio

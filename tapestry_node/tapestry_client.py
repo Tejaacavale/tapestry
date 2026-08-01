@@ -36,18 +36,24 @@ class TapestryClient:
         if channel is not None:
             await channel.close()
 
-    async def _call(self, method_name, request):
+    async def _call(self, method_name, request, timeout=None):
         channel = self._get_channel()
         stub = tapestry_pb2_grpc.TapestryNodeStub(channel)
+        call_timeout = self.TIMEOUT if timeout is None else timeout
         try:
             method = getattr(stub, method_name)
-            return await method(request, timeout=self.TIMEOUT)
+            return await method(request, timeout=call_timeout)
         except grpc.aio.AioRpcError:
             await self._invalidate_channel()
             return None
         except asyncio.CancelledError:
             await self._invalidate_channel()
-            raise
+            # Peer death / channel teardown often surfaces as CancelledError in
+            # grpc.aio. Only propagate when *this* task is actually cancelling.
+            task = asyncio.current_task()
+            if task is not None and getattr(task, "cancelling", lambda: 0)() > 0:
+                raise
+            return None
 
     # --- Routing ---
     async def route_message(self, sender_addr, destination_id, payload):
@@ -99,7 +105,8 @@ class TapestryClient:
     async def initiate_multicast(self, new_node, holes):
         """Called by the new node to start the process at the Surrogate."""
         request = tapestry_pb2.InitiateMulticastRequest(new_node=new_node, holes=holes)
-        return await self._call('InitiateMulticast', request)
+        # Multicast fans out; allow longer than ordinary RPCs.
+        return await self._call('InitiateMulticast', request, timeout=30.0)
 
     async def send_multicast(self, new_node, prefix_len, holes):
         """Called recursively to forward multicast."""
@@ -108,7 +115,7 @@ class TapestryClient:
             prefix_length=prefix_len,
             holes=holes
         )
-        return await self._call('HandleMulticast', request)
+        return await self._call('HandleMulticast', request, timeout=30.0)
 
     async def suggest_neighbor(self, neighbor, level, digit):
         """Used by existing nodes to push hole-filling neighbors to the new node."""

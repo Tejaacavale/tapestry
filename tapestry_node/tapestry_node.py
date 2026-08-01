@@ -257,6 +257,14 @@ class TapestryNode:
         s_client = TapestryClient(surrogate)
         try:
             multicast_resp = await s_client.initiate_multicast(self.get_address_pb(), holes=holes_list)
+        except asyncio.CancelledError:
+            # Treat peer-driven cancel during join as a soft failure unless the
+            # join task itself is being cancelled by the runtime.
+            task = asyncio.current_task()
+            if task is not None and getattr(task, "cancelling", lambda: 0)() > 0:
+                raise
+            print(f"[{self.id[:6]}] Multicast cancelled by peer/network.")
+            return False
         except Exception as e:
             print(f"[{self.id[:6]}] Multicast failed: {e}")
             return False
@@ -522,6 +530,13 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
     async def _handle_multicast_logic(self, new_node, prefix_len, holes=None):
         if holes is None: holes = []
 
+        # Dedup: full-mesh topologies otherwise re-forward forever and time out.
+        if not hasattr(self.node, "_multicast_seen"):
+            self.node._multicast_seen = set()
+        if new_node.id in self.node._multicast_seen:
+            return
+        self.node._multicast_seen.add(new_node.id)
+
         # 1. Add to own table (Update local state)
         await self.node.add_neighbor_and_register(new_node)
         
@@ -553,15 +568,22 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
 
         # 4. [Component A] Forward "Acknowledged" Multicast
         tasks = []
+        forwarded = set()
         for level in range(prefix_len, GUID_LENGTH):
             for digit in range(BASE):
                 neighbor = self.node.neighbor_map[level][digit]
-                if neighbor and neighbor.id != self.node.id and neighbor.id != new_node.id:
-                    # Check prefix match for multicast tree constraint
-                    p_neighbor = self.node._get_shared_prefix_len(neighbor.id, new_node.id)
-                    if p_neighbor >= prefix_len:
-                        client = TapestryClient(neighbor)
-                        tasks.append(client.send_multicast(new_node, prefix_len, holes))
+                if (
+                    not neighbor
+                    or neighbor.id in (self.node.id, new_node.id)
+                    or neighbor.id in forwarded
+                ):
+                    continue
+                # Check prefix match for multicast tree constraint
+                p_neighbor = self.node._get_shared_prefix_len(neighbor.id, new_node.id)
+                if p_neighbor >= prefix_len:
+                    forwarded.add(neighbor.id)
+                    client = TapestryClient(neighbor)
+                    tasks.append(client.send_multicast(new_node, prefix_len, holes))
         
         if tasks: 
             await asyncio.gather(*tasks, return_exceptions=True)

@@ -13,13 +13,16 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '.')))
 from tapestry_node.tapestry_client import TapestryClient
 from tapestry_node.tapestry_node import TapestryNode, TapestryServicer, tapestry_pb2_grpc, tapestry_pb2
 
-# --- Configuration ---
-INITIAL_NODES = 40      
-START_PORT = 59000
+# --- Configuration (override with env for quicker smoke runs) ---
+INITIAL_NODES = int(os.environ.get("TAPESTRY_CACHE_NODES", "40"))
+START_PORT = int(os.environ.get("TAPESTRY_CACHE_PORT", "59000"))
 HOST = '127.0.0.1'
-FILE_COUNT = 1000        
-TEST_DURATION = 120      # Seconds per run
-SEED = 42               # Fixed seed for reproducibility
+FILE_COUNT = int(os.environ.get("TAPESTRY_CACHE_FILES", "1000"))
+TEST_DURATION = float(os.environ.get("TAPESTRY_CACHE_DURATION", "120"))  # seconds per run
+SEED = int(os.environ.get("TAPESTRY_CACHE_SEED", "42"))
+# Cache ON should beat cache OFF; allow small noise margin.
+MIN_SPEEDUP = float(os.environ.get("TAPESTRY_CACHE_MIN_SPEEDUP", "1.05"))
+MIN_SUCCESSFUL_OPS = int(os.environ.get("TAPESTRY_CACHE_MIN_OPS", "20"))
 
 class SimulationRun:
     def __init__(self, cache_enabled, run_id, start_port):
@@ -145,6 +148,13 @@ class SimulationRun:
 async def main():
     avg_on = 0.0
     avg_off = 0.0
+    ops_on = 0
+    ops_off = 0
+
+    print(
+        f"[CONFIG] nodes={INITIAL_NODES} files={FILE_COUNT} "
+        f"duration={TEST_DURATION}s seed={SEED}"
+    )
 
     # --- RUN 1: CACHE ENABLED ---
     print("==========================================")
@@ -156,14 +166,15 @@ async def main():
     try:
         await sim_on.bootstrap()
         await sim_on.run_load()
+        ops_on = len(sim_on.latencies)
         if sim_on.latencies:
-            avg_on = sum(sim_on.latencies) / len(sim_on.latencies)
-            print(f"  [RESULT] Average Latency (Cache ON): {avg_on:.4f} ms")
+            avg_on = sum(sim_on.latencies) / ops_on
+            print(f"  [RESULT] Average Latency (Cache ON): {avg_on:.4f} ms ({ops_on} ops)")
     finally:
         await sim_on.cleanup()
     
     # Wait for ports to clear
-    await asyncio.sleep(5)
+    await asyncio.sleep(2)
 
     # --- RUN 2: CACHE DISABLED ---
     print("\n==========================================")
@@ -176,19 +187,38 @@ async def main():
     try:
         await sim_off.bootstrap()
         await sim_off.run_load()
+        ops_off = len(sim_off.latencies)
         if sim_off.latencies:
-            avg_off = sum(sim_off.latencies) / len(sim_off.latencies)
-            print(f"  [RESULT] Average Latency (Cache OFF): {avg_off:.4f} ms")
+            avg_off = sum(sim_off.latencies) / ops_off
+            print(f"  [RESULT] Average Latency (Cache OFF): {avg_off:.4f} ms ({ops_off} ops)")
     finally:
         await sim_off.cleanup()
 
     print("\n[DONE] Comparison complete.")
     print(f"Summary:")
-    print(f"  Cache ON Average:  {avg_on:.4f} ms")
-    print(f"  Cache OFF Average: {avg_off:.4f} ms")
+    print(f"  Cache ON Average:  {avg_on:.4f} ms ({ops_on} ops)")
+    print(f"  Cache OFF Average: {avg_off:.4f} ms ({ops_off} ops)")
+    speedup = (avg_off / avg_on) if avg_on > 0 else 0.0
     if avg_on > 0:
-        print(f"  Speedup Factor:    {avg_off / avg_on:.2f}x")
+        print(f"  Speedup Factor:    {speedup:.2f}x")
     print(f"Data saved to:\n  - {sim_on.log_filename}\n  - {sim_off.log_filename}")
 
+    # Hard pass criteria: enough successful fetches, and cache must help.
+    if ops_on < MIN_SUCCESSFUL_OPS or ops_off < MIN_SUCCESSFUL_OPS:
+        print(
+            f"*** FAILED *** insufficient successful fetches "
+            f"(need >= {MIN_SUCCESSFUL_OPS} each)"
+        )
+        return False
+    if speedup < MIN_SPEEDUP:
+        print(
+            f"*** FAILED *** cache speedup {speedup:.2f}x < required {MIN_SPEEDUP:.2f}x"
+        )
+        return False
+
+    print(f"*** PASSED *** cache speedup {speedup:.2f}x")
+    return True
+
 if __name__ == '__main__':
-    asyncio.run(main())
+    ok = asyncio.run(main())
+    sys.exit(0 if ok else 1)

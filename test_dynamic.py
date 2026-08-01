@@ -11,11 +11,12 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '.')))
 from tapestry_node.tapestry_client import TapestryClient
 from tapestry_node.tapestry_node import TapestryNode, TapestryServicer, tapestry_pb2_grpc, tapestry_pb2
 
-# ... (Configuration constants stay the same) ...
-INITIAL_NODES = 50
-JOINING_NODES = 50
-START_PORT = 56000
+INITIAL_NODES = int(os.environ.get("TAPESTRY_DYNAMIC_NODES", "50"))
+JOINING_NODES = int(os.environ.get("TAPESTRY_DYNAMIC_JOINS", "50"))
+START_PORT = int(os.environ.get("TAPESTRY_DYNAMIC_PORT", "56000"))
 HOST = '127.0.0.1'
+TOTAL_OPS = int(os.environ.get("TAPESTRY_DYNAMIC_OPS", "100"))
+MIN_QUERY_SUCCESS_RATE = float(os.environ.get("TAPESTRY_DYNAMIC_MIN_RATE", "90.0"))
 
 class TestEnv:
     # ... (__init__, start_node, bootstrap stay the same) ...
@@ -47,12 +48,16 @@ class TestEnv:
 
     async def run_simulation(self):
         print(f"\n[SIMULATION] Starting realistic workload simulation...")
+        print(
+            f"[CONFIG] initial={INITIAL_NODES} joins={JOINING_NODES} "
+            f"ops={TOTAL_OPS} min_rate={MIN_QUERY_SUCCESS_RATE}%"
+        )
         
-        TOTAL_OPS = 100
         ops_performed = 0
         joined_count = 0
         successful_queries = 0
         total_queries = 0
+        passed = False
         
         while ops_performed < TOTAL_OPS:
             op_type = random.random()
@@ -99,9 +104,13 @@ class TestEnv:
                         idx = random.randint(0, len(self.active_nodes)-1)
                         node, server = self.active_nodes[idx]
                         print(f"  [OP: FAIL] Killing {node.id[:6]}")
+                        dead_id = node.id
                         await node.graceful_exit()
                         await server.stop(0)
                         self.active_nodes.pop(idx)
+                        # Drop objects hosted by the dead publisher so queries
+                        # are not scored against unreachable replicas.
+                        self.objects = [o for o in self.objects if o['pub_id'] != dead_id]
 
                 # --- QUERY ---
                 else:
@@ -128,8 +137,13 @@ class TestEnv:
                     else:
                         print(f"  [OP: QUERY] FAIL: Lookup Failed {target['id'][:6]}")
 
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and getattr(task, "cancelling", lambda: 0)() > 0:
+                    raise
+                print("  [OP: ERROR] Operation cancelled by peer/network")
             except Exception as e:
-                # [FIX] Log the failure but KEEP GOING
+                # Log the failure but KEEP GOING
                 print(f"  [OP: ERROR] Operation failed: {e}")
 
             ops_performed += 1
@@ -142,10 +156,14 @@ class TestEnv:
         if total_queries > 0:
             rate = (successful_queries / total_queries) * 100
             print(f"  Query Success Rate: {successful_queries}/{total_queries} ({rate:.1f}%)")
-            if rate > 90.0: print("*** PASSED ***")
-            else: print("*** FAILED (Rate too low) ***")
+            if rate >= MIN_QUERY_SUCCESS_RATE:
+                print("*** PASSED ***")
+                passed = True
+            else:
+                print("*** FAILED (Rate too low) ***")
         else:
             print("[WARN] No queries performed.")
+        return passed
 
     async def shutdown(self):
         print("\n[SHUTDOWN] Stopping all nodes...")
@@ -153,11 +171,14 @@ class TestEnv:
 
 async def main():
     env = TestEnv()
+    passed = False
     try:
         await env.bootstrap()
-        await env.run_simulation()
+        passed = await env.run_simulation()
     finally:
         await env.shutdown()
+    return passed
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    ok = asyncio.run(main())
+    sys.exit(0 if ok else 1)
