@@ -15,10 +15,10 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '.')))
 from tapestry_node.tapestry_client import TapestryClient
 from tapestry_node.tapestry_node import TapestryNode, TapestryServicer, hex_to_int, GUID_LENGTH, BASE
 
-# --- CONFIGURATION ---
-NUM_NODES = 100
-START_PORT = 51000  # Starting high to avoid conflicts
-NUM_OBJECTS = 20    # Number of random files to publish/query
+# --- CONFIGURATION (env overrides for quicker smoke runs) ---
+NUM_NODES = int(os.environ.get("TAPESTRY_LARGE_NODES", "100"))
+START_PORT = int(os.environ.get("TAPESTRY_LARGE_PORT", "51000"))
+NUM_OBJECTS = int(os.environ.get("TAPESTRY_LARGE_OBJECTS", "20"))
 TEST_HOST = '127.0.0.1'
 
 # Data structures to track our simulation
@@ -104,6 +104,7 @@ async def start_node(port):
 # --- TEST EXECUTION ---
 async def run_large_scale_test():
     active_nodes = []
+    passed = False
     
     print(f"--- TAPESTRY LARGE SCALE TEST ({NUM_NODES} Nodes) ---")
     
@@ -161,10 +162,8 @@ async def run_large_scale_test():
             client = TapestryClient(publisher.get_address_pb())
             resp = await client.publish_object(pointer)
             
-            if resp.success:
+            if resp and resp.success:
                 success_count += 1
-                # Optional: Print less verbose for large scale
-                # print(f"  Published {obj.id[:6]} via Node {publisher.id[:6]}")
             else:
                 print(f"  FAILED to publish {obj.id[:6]}")
         
@@ -193,12 +192,12 @@ async def run_large_scale_test():
                 object_id=obj.id
             )
             
-            if lookup.found:
+            if lookup and lookup.found:
                 # Fetch Content
                 replica_client = TapestryClient(lookup.server_addr)
                 fetch = await replica_client.fetch_object(obj.id)
                 
-                if fetch.found and fetch.content == obj.content:
+                if fetch and fetch.found and fetch.content == obj.content:
                     queries_passed += 1
                 else:
                     print(f"  [FAIL] Data Mismatch for {obj.id[:6]}")
@@ -207,8 +206,9 @@ async def run_large_scale_test():
 
         print(f"\n[RESULTS] {queries_passed}/{NUM_OBJECTS} Queries Successful.")
         
-        if queries_passed == NUM_OBJECTS:
+        if queries_passed == NUM_OBJECTS and success_count == NUM_OBJECTS:
             print("\n*** LARGE SCALE TEST PASSED ***")
+            passed = True
         else:
             print("\n*** LARGE SCALE TEST FAILED ***")
 
@@ -220,8 +220,11 @@ async def run_large_scale_test():
     finally:
         print(f"\n[CLEANUP] Stopping {len(active_nodes)} servers...")
         # Graceful shutdown
-        await asyncio.gather(*[n.server.stop(0) for n in active_nodes])
+        await asyncio.gather(*[n.server.stop(0) for n in active_nodes], return_exceptions=True)
         print("Done.")
 
+    return passed
+
 if __name__ == '__main__':
-    asyncio.run(run_large_scale_test())
+    ok = asyncio.run(run_large_scale_test())
+    sys.exit(0 if ok else 1)

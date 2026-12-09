@@ -60,6 +60,15 @@ class TapestryNode:
             else: break
         return p
 
+    @staticmethod
+    def _guid_distance(id_a: str, id_b: str) -> int:
+        return abs(int(id_a, 16) - int(id_b, 16))
+
+    def _required_prefix(self, level: int, digit: int, node_id: str = None) -> str:
+        """Prefix a neighbor must have to occupy (level, digit) in node_id's table."""
+        base_id = node_id if node_id is not None else self.id
+        return base_id[:level] + f"{digit:x}"
+
     def store_object_pointer(self, pointer, level, content=None):
         oid = pointer.object_id
         if oid not in self.local_objects:
@@ -74,6 +83,58 @@ class TapestryNode:
         entry = {'pointer': pointer, 'level': level}
         if content: entry['content'] = content
         self.local_objects[oid].append(entry)
+
+    def insert_neighbor(self, node_address: tapestry_pb2.NodeAddress) -> bool:
+        """
+        Insert a learned node into every applicable routing-table row.
+
+        Classic Tapestry: for each level i where the first i digits match,
+        place the neighbor in column neighbor[i], skipping the self-digit column
+        so surrogate routing can still advance to the next level.
+        """
+        if node_address.id == self.id:
+            return False
+
+        inserted = False
+        for level in range(GUID_LENGTH):
+            if node_address.id[:level] != self.id[:level]:
+                break
+
+            digit = hex_to_int(node_address.id[level])
+            my_digit = hex_to_int(self.id[level])
+            if digit == my_digit:
+                continue
+
+            existing = self.neighbor_map[level][digit]
+            if existing is None:
+                self.neighbor_map[level][digit] = node_address
+                inserted = True
+            elif existing.id != node_address.id:
+                # Prefer the neighbor closer to this node (GUID distance proxy).
+                if self._guid_distance(node_address.id, self.id) < self._guid_distance(existing.id, self.id):
+                    self.neighbor_map[level][digit] = node_address
+                    inserted = True
+        return inserted
+
+    def find_neighbor_for_prefix(self, required_prefix: str, excluded_ids=None):
+        """Find a known node (self or neighbor) whose ID starts with required_prefix."""
+        if excluded_ids is None:
+            excluded_ids = set()
+        else:
+            excluded_ids = set(excluded_ids)
+
+        if self.id.startswith(required_prefix) and self.id not in excluded_ids:
+            return self.get_address_pb()
+
+        for level in range(LEVELS):
+            for neighbor in self.neighbor_map[level]:
+                if (
+                    neighbor
+                    and neighbor.id not in excluded_ids
+                    and neighbor.id.startswith(required_prefix)
+                ):
+                    return neighbor
+        return None
 
     def _next_hop(self, destination_id: str, excluded_ids=None):
         if excluded_ids is None: excluded_ids = []
@@ -115,12 +176,8 @@ class TapestryNode:
         if node_address.id == self.id:
             return
 
-        level = self._get_shared_prefix_len(self.id, node_address.id)
-        
-        if level < GUID_LENGTH:
-            digit = hex_to_int(node_address.id[level])
-            self.neighbor_map[level][digit] = node_address
-
+        inserted = self.insert_neighbor(node_address)
+        if inserted:
             # Check for object transfers and register backpointer
             asyncio.create_task(self.check_transfer_opportunity(node_address))
             asyncio.create_task(self._safe_register(node_address))
@@ -129,25 +186,39 @@ class TapestryNode:
         try:
             client = TapestryClient(node_address)
             await client.add_backpointer(self.get_address_pb())
-        except: pass
+        except Exception as e:
+            print(f"[{self.id[:6]}] Backpointer register failed for {node_address.id[:6]}: {e}")
 
     async def check_transfer_opportunity(self, new_node_addr):
         """
         Checks if the new neighbor is a better root for any locally held pointers.
-        If so, transfers them. (Component B of Join)
+        If so, transfers them and deletes local copies. (Component B of Join)
         """
         keys_copy = list(self.local_objects.keys())
         for oid in keys_copy:
             next_hop = self._next_hop(oid)
             
             if next_hop and next_hop.id == new_node_addr.id:
-                for entry in self.local_objects[oid]:
+                remaining = []
+                for entry in list(self.local_objects.get(oid, [])):
                     ptr = entry['pointer']
-                    if ptr.server_addr.id != self.id:
-                        try:
-                            client = TapestryClient(new_node_addr)
-                            await client.transfer_object(ptr)
-                        except: pass
+                    # Keep content we host locally; transfer location pointers we only route for.
+                    if ptr.server_addr.id == self.id:
+                        remaining.append(entry)
+                        continue
+                    try:
+                        client = TapestryClient(new_node_addr)
+                        resp = await client.transfer_object(ptr)
+                        if not (resp and resp.success):
+                            remaining.append(entry)
+                    except Exception as e:
+                        print(f"[{self.id[:6]}] Transfer of {oid[:6]} failed: {e}")
+                        remaining.append(entry)
+
+                if remaining:
+                    self.local_objects[oid] = remaining
+                elif oid in self.local_objects:
+                    del self.local_objects[oid]
 
     def _find_replacement_at_level(self, level, excluded_id=None):
         if level >= LEVELS: return None
@@ -179,34 +250,63 @@ class TapestryNode:
                 if self.neighbor_map[l][d] is None:
                     holes_list.append(l * BASE + d)
 
-        # [FIX] "Acknowledged" Multicast
-        # We WAIT for this to finish. During this wait:
+        # "Acknowledged" Multicast — wait for completion so:
         # 1. Existing nodes update their tables.
         # 2. Existing nodes transfer objects to us (Component B).
         # 3. Existing nodes send SuggestNeighbor RPCs to fill our holes (Component A).
         s_client = TapestryClient(surrogate)
         try:
-            await s_client.initiate_multicast(self.get_address_pb(), holes=holes_list)
+            multicast_resp = await s_client.initiate_multicast(self.get_address_pb(), holes=holes_list)
+        except asyncio.CancelledError:
+            # Treat peer-driven cancel during join as a soft failure unless the
+            # join task itself is being cancelled by the runtime.
+            task = asyncio.current_task()
+            if task is not None and getattr(task, "cancelling", lambda: 0)() > 0:
+                raise
+            print(f"[{self.id[:6]}] Multicast cancelled by peer/network.")
+            return False
         except Exception as e:
-            print(f"Multicast failed: {e}")
+            print(f"[{self.id[:6]}] Multicast failed: {e}")
+            return False
+
+        if not multicast_resp or not multicast_resp.success:
+            print(f"[{self.id[:6]}] Join failed: Multicast did not complete successfully.")
+            return False
         
         # Add the surrogate itself as a fallback
         await self.add_neighbor_and_register(surrogate)
         
+        # Brief settle for fire-and-forget SuggestNeighbor tasks on peers.
         await asyncio.sleep(1)
         print(f"[{self.id[:6]}] Join complete.")
         return True
+
+    def _iter_unique_neighbors(self):
+        seen = set()
+        for level in range(LEVELS):
+            for neighbor in self.neighbor_map[level]:
+                if neighbor and neighbor.id not in seen and neighbor.id != self.id:
+                    seen.add(neighbor.id)
+                    yield neighbor
 
     async def graceful_exit(self):
         print(f"[{self.id[:6]}] Initiating Graceful Exit...")
         tasks = []
 
-        # 1. Notify Backpointers
-        for b_id, b_addr in self.backpointers.items():
+        # 1. Notify nodes that point at us (backpointers) AND routing neighbors.
+        notified = set()
+        for b_id, b_addr in list(self.backpointers.items()):
             p = self._get_shared_prefix_len(b_id, self.id)
             replacement = self._find_replacement_at_level(p, excluded_id=b_id)
-            client = TapestryClient(b_addr)
-            tasks.append(client.notify_leave(self.id, replacement))
+            tasks.append(TapestryClient(b_addr).notify_leave(self.id, replacement))
+            notified.add(b_id)
+
+        for neighbor in self._iter_unique_neighbors():
+            if neighbor.id in notified:
+                continue
+            p = self._get_shared_prefix_len(neighbor.id, self.id)
+            replacement = self._find_replacement_at_level(p, excluded_id=neighbor.id)
+            tasks.append(TapestryClient(neighbor).notify_leave(self.id, replacement))
         
         # 2. Object Migration
         all_objects = list(self.local_objects.items())
@@ -224,6 +324,9 @@ class TapestryNode:
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.local_objects.clear()
+        self.backpointers.clear()
             
         await asyncio.sleep(1) 
         print(f"[{self.id[:6]}] Exit complete.")
@@ -276,7 +379,7 @@ class TapestryNode:
             final_client = TapestryClient(server_addr)
             fetch_resp = await final_client.fetch_object(object_id)
             
-            if fetch_resp.found:
+            if fetch_resp and fetch_resp.found:
                 self.cache.put_content(object_id, fetch_resp.content)
                 return fetch_resp.content
         
@@ -302,8 +405,14 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
             response = await next_hop_client.route_message(request.sender, destination, request.payload)
             if response and response.success:
                 return response
-            else:
-                dead_nodes.append(next_hop_address.id)
+
+            dead_nodes.append(next_hop_address.id)
+            # Evict dead next-hop from the local routing table.
+            for l in range(LEVELS):
+                for d in range(BASE):
+                    neighbor = self.node.neighbor_map[l][d]
+                    if neighbor and neighbor.id == next_hop_address.id:
+                        self.node.neighbor_map[l][d] = None
         return tapestry_pb2.StatusResponse(success=False, message="Routing failed after retries.")
 
     async def PublishObject(self, request, context):
@@ -372,7 +481,14 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
             for d in range(BASE):
                 neighbor = self.node.neighbor_map[l][d]
                 if neighbor and neighbor.id == lid:
-                    if rep and rep.id:
+                    # Prefer a per-slot match for this hole; fall back to provided replacement.
+                    required_prefix = self.node._required_prefix(l, d)
+                    slot_rep = self.node.find_neighbor_for_prefix(
+                        required_prefix, excluded_ids={lid, self.node.id}
+                    )
+                    if slot_rep:
+                        self.node.neighbor_map[l][d] = slot_rep
+                    elif rep and rep.id and rep.id.startswith(required_prefix):
                         self.node.neighbor_map[l][d] = rep
                     else:
                         self.node.neighbor_map[l][d] = None
@@ -414,6 +530,13 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
     async def _handle_multicast_logic(self, new_node, prefix_len, holes=None):
         if holes is None: holes = []
 
+        # Dedup: full-mesh topologies otherwise re-forward forever and time out.
+        if not hasattr(self.node, "_multicast_seen"):
+            self.node._multicast_seen = set()
+        if new_node.id in self.node._multicast_seen:
+            return
+        self.node._multicast_seen.add(new_node.id)
+
         # 1. Add to own table (Update local state)
         await self.node.add_neighbor_and_register(new_node)
         
@@ -422,41 +545,72 @@ class TapestryServicer(tapestry_pb2_grpc.TapestryNodeServicer):
         await self.node.check_transfer_opportunity(new_node)
 
         # 3. [Component A] Hole Filling
-        # If we have neighbors that fill the new node's holes, tell the new node!
+        # holes encode empty slots in the JOINING node's table. Suggest peers
+        # that match the joining node's required prefix, not our own cell.
         if holes:
             new_node_client = TapestryClient(new_node)
             for encoded_hole in holes:
                 h_level = encoded_hole // BASE
                 h_digit = encoded_hole % BASE
-                
-                potential_neighbor = self.node.neighbor_map[h_level][h_digit]
+                if not (0 <= h_level < LEVELS and 0 <= h_digit < BASE):
+                    continue
+
+                required_prefix = self.node._required_prefix(h_level, h_digit, new_node.id)
+                potential_neighbor = self.node.find_neighbor_for_prefix(
+                    required_prefix, excluded_ids={new_node.id}
+                )
                 if potential_neighbor:
-                    # Fire-and-forget the suggestion to avoid deadlock, but this
-                    # helps the new node build its table.
+                    # Fire-and-forget to avoid multicast deadlock while still
+                    # helping the new node fill its table.
                     asyncio.create_task(
                         new_node_client.suggest_neighbor(potential_neighbor, h_level, h_digit)
                     )
 
         # 4. [Component A] Forward "Acknowledged" Multicast
         tasks = []
+        forwarded = set()
         for level in range(prefix_len, GUID_LENGTH):
             for digit in range(BASE):
                 neighbor = self.node.neighbor_map[level][digit]
-                if neighbor and neighbor.id != self.node.id:
-                    # Check prefix match for multicast tree constraint
-                    p_neighbor = self.node._get_shared_prefix_len(neighbor.id, new_node.id)
-                    if p_neighbor >= prefix_len:
-                        client = TapestryClient(neighbor)
-                        tasks.append(client.send_multicast(new_node, prefix_len, holes))
+                if (
+                    not neighbor
+                    or neighbor.id in (self.node.id, new_node.id)
+                    or neighbor.id in forwarded
+                ):
+                    continue
+                # Check prefix match for multicast tree constraint
+                p_neighbor = self.node._get_shared_prefix_len(neighbor.id, new_node.id)
+                if p_neighbor >= prefix_len:
+                    forwarded.add(neighbor.id)
+                    client = TapestryClient(neighbor)
+                    tasks.append(client.send_multicast(new_node, prefix_len, holes))
         
         if tasks: 
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    # --- [FIX] Suggest Neighbor Handler ---
     async def SuggestNeighbor(self, request, context):
-        """Received a suggestion to fill a routing table hole."""
+        """Fill the exact routing-table hole identified by (level, digit)."""
         neighbor = request.neighbor
-        await self.node.add_neighbor_and_register(neighbor)
+        level = request.level
+        digit = request.digit
+
+        if not (0 <= level < LEVELS and 0 <= digit < BASE):
+            return tapestry_pb2.StatusResponse(success=False, message="Invalid hole coordinates.")
+
+        required_prefix = self.node._required_prefix(level, digit)
+        if not neighbor.id.startswith(required_prefix):
+            return tapestry_pb2.StatusResponse(success=False, message="Neighbor does not match hole prefix.")
+
+        existing = self.node.neighbor_map[level][digit]
+        if existing is None or (
+            existing.id != neighbor.id
+            and self.node._guid_distance(neighbor.id, self.node.id)
+            < self.node._guid_distance(existing.id, self.node.id)
+        ):
+            self.node.neighbor_map[level][digit] = neighbor
+            asyncio.create_task(self.node._safe_register(neighbor))
+            asyncio.create_task(self.node.check_transfer_opportunity(neighbor))
+
         return tapestry_pb2.StatusResponse(success=True)
 
 async def serve(host, port):

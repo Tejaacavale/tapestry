@@ -2,9 +2,11 @@ import grpc.aio
 from . import tapestry_pb2
 from . import tapestry_pb2_grpc
 import asyncio
+from collections import OrderedDict
 
-# Global cache to implement the "Neighbor Link Layer".
-_CHANNEL_CACHE = {}
+# Global LRU cache for the "Neighbor Link Layer".
+_CHANNEL_CACHE = OrderedDict()
+_CHANNEL_CACHE_MAX = 256
 
 class TapestryClient:
     """
@@ -14,30 +16,43 @@ class TapestryClient:
         self.address = node_address
         self.target = f'{node_address.host}:{node_address.port}'
         
-        # [FIX] Timeout sufficient for local simulation/concurrency
+        # Timeout sufficient for local simulation/concurrency
         self.TIMEOUT = 5.0
 
     def _get_channel(self):
-        if self.target not in _CHANNEL_CACHE:
-            _CHANNEL_CACHE[self.target] = grpc.aio.insecure_channel(self.target)
-        return _CHANNEL_CACHE[self.target]
+        if self.target in _CHANNEL_CACHE:
+            _CHANNEL_CACHE.move_to_end(self.target)
+            return _CHANNEL_CACHE[self.target]
+
+        channel = grpc.aio.insecure_channel(self.target)
+        _CHANNEL_CACHE[self.target] = channel
+        while len(_CHANNEL_CACHE) > _CHANNEL_CACHE_MAX:
+            _, old = _CHANNEL_CACHE.popitem(last=False)
+            asyncio.create_task(old.close())
+        return channel
 
     async def _invalidate_channel(self):
-        if self.target in _CHANNEL_CACHE:
-            channel = _CHANNEL_CACHE.pop(self.target)
+        channel = _CHANNEL_CACHE.pop(self.target, None)
+        if channel is not None:
             await channel.close()
 
-    async def _call(self, method_name, request):
+    async def _call(self, method_name, request, timeout=None):
         channel = self._get_channel()
         stub = tapestry_pb2_grpc.TapestryNodeStub(channel)
+        call_timeout = self.TIMEOUT if timeout is None else timeout
         try:
             method = getattr(stub, method_name)
-            return await method(request, timeout=self.TIMEOUT)
+            return await method(request, timeout=call_timeout)
         except grpc.aio.AioRpcError:
             await self._invalidate_channel()
             return None
         except asyncio.CancelledError:
             await self._invalidate_channel()
+            # Peer death / channel teardown often surfaces as CancelledError in
+            # grpc.aio. Only propagate when *this* task is actually cancelling.
+            task = asyncio.current_task()
+            if task is not None and getattr(task, "cancelling", lambda: 0)() > 0:
+                raise
             return None
 
     # --- Routing ---
@@ -90,7 +105,8 @@ class TapestryClient:
     async def initiate_multicast(self, new_node, holes):
         """Called by the new node to start the process at the Surrogate."""
         request = tapestry_pb2.InitiateMulticastRequest(new_node=new_node, holes=holes)
-        return await self._call('InitiateMulticast', request)
+        # Multicast fans out; allow longer than ordinary RPCs.
+        return await self._call('InitiateMulticast', request, timeout=30.0)
 
     async def send_multicast(self, new_node, prefix_len, holes):
         """Called recursively to forward multicast."""
@@ -99,7 +115,7 @@ class TapestryClient:
             prefix_length=prefix_len,
             holes=holes
         )
-        return await self._call('HandleMulticast', request)
+        return await self._call('HandleMulticast', request, timeout=30.0)
 
     async def suggest_neighbor(self, neighbor, level, digit):
         """Used by existing nodes to push hole-filling neighbors to the new node."""
